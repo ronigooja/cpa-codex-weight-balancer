@@ -116,7 +116,7 @@ POST /v0/management/cpa-codex-weight-balancer/refresh
 
 每行的 `weight` 是插件自己的目标值，不一定是磁盘上的值：预热期间它读作 0，而凭据保留它原有的权重。
 
-探测失败会冻结该行的状态与权重，并设置它的 `error`；冻结的权重超过 `freshness` 后 `stale` 变为 true。因此从未定过价的凭据，在预热期间和每次探测都失败时，读起来都是 `pending`、权重 0——靠 `error` 区分二者。
+探测失败时状态为 `pending`，保留原权重并设置 `error`；上次有效探测距今超过 `freshness` 后 `stale` 变为 true。
 
 `weights_pending` 统计插件想改动的权重数；`weights_written` 统计真正送达宿主的保存数。插件不声称知道宿主是否重置了它的路由累加器——这它观测不到。两者在保存被拒、以及保存前的紧邻重读发现别的写入者已把目标值写好时会不同。被拒的保存在下一轮重试，而不是记为已完成。
 

@@ -193,7 +193,7 @@ no tokens, no credential JSON and no file names.
 The `weight` on each row is the plugin's own target, not necessarily what is on disk:
 during warmup it reads 0 while the credential keeps whatever weight it already had.
 
-A failed probe freezes a row's state and weight and sets its `error`; `stale` turns true
+A failed probe marks a row `pending`, keeps its previous weight and sets its `error`; `stale` turns true
 once the frozen weight is older than `freshness`. A credential never priced yet therefore
 reads `pending` at 0 both while warming up and while every probe fails — `error` is what
 tells them apart.

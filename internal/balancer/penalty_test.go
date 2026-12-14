@@ -101,14 +101,18 @@ func TestErrorsLowerTheWeight(t *testing.T) {
 	}
 }
 
-func TestFullErrorPenaltyLeavesThePreviousPriceUntouched(t *testing.T) {
+func TestEveryRequestFailingStillNeverExcludes(t *testing.T) {
 	f := newFleet(penalized())
-	before := f.run(t, 2, map[string]Outcomes{"a": {Requests: 10}})["a"]
-	bucket := f.Accounts()["a"].Bucket
-	f.at = f.at.Add(DefaultErrorWindow)
-	after := f.run(t, 2, map[string]Outcomes{"a": {Requests: 10, Failures: 10}})["a"]
-	if after.State != StatePending || after.Write || after.Weight != before.Weight || f.Accounts()["a"].Bucket != bucket {
-		t.Fatalf("full discount changed the price: %+v -> %+v", before, after)
+	d := f.run(t, 80, map[string]Outcomes{
+		"clean":  {Requests: 50},
+		"broken": {Requests: 50, Failures: 50},
+	})
+	broken := d["broken"]
+	if broken.Weight < f.Policy.Quantizer.MinWeight {
+		t.Fatalf("got %+v, want a positive weight", broken)
+	}
+	if broken.Weight != f.Policy.Quantizer.MinWeight {
+		t.Fatalf("broken at %d: a credential failing everything must sink to the floor", broken.Weight)
 	}
 }
 
@@ -134,7 +138,7 @@ func TestOccasionalErrorsStayInsideHysteresis(t *testing.T) {
 
 func TestPenaltyHoldsForTheWindowThenLifts(t *testing.T) {
 	f := newFleet(penalized())
-	burst := f.run(t, 4, map[string]Outcomes{"clean": {Requests: 20}, "faulty": {Requests: 20, Failures: 15}})
+	burst := f.run(t, 4, map[string]Outcomes{"clean": {Requests: 20}, "faulty": {Requests: 20, Failures: 20}})
 	if burst["faulty"].Weight >= burst["clean"].Weight {
 		t.Fatalf("setup: faulty %d not below clean %d", burst["faulty"].Weight, burst["clean"].Weight)
 	}
@@ -154,10 +158,10 @@ func TestPenaltyHoldsForTheWindowThenLifts(t *testing.T) {
 func TestIdlePenaltyLiftsInOneWrite(t *testing.T) {
 	// Every write wipes the host's accumulator. An account that draws no traffic
 	// gathers no evidence, so its rate moves only as samples leave the window; a
-	// constant failure share holds the same discount until the last sample
-	// leaves, and the weight comes back in one step rather than a write per bucket.
+	// burst of nothing but failures holds at 1 until the last of it leaves, and
+	// comes back in one step rather than a write per bucket on the way up.
 	f := newFleet(penalized())
-	f.run(t, 4, map[string]Outcomes{"clean": {Requests: 20}, "faulty": {Requests: 20, Failures: 15}})
+	f.run(t, 4, map[string]Outcomes{"clean": {Requests: 20}, "faulty": {Requests: 20, Failures: 20}})
 	idle := map[string]Outcomes{"clean": {}, "faulty": {}}
 	writes := 0
 	var after map[string]Decision
@@ -212,19 +216,22 @@ func TestRestoredEngineKeepsTheWindow(t *testing.T) {
 	near(t, next.Accounts()["a"].ErrorRate, 0.5)
 }
 
-func TestDiscountUnderflowLeavesWeightUntouched(t *testing.T) {
-	p := penalized()
-	e := NewEngine(p)
-	e.Restore(map[string]Account{"a": {ErrorRate: 0.75}}, nil)
-	week := 7 * 24 * time.Hour
-	tiny := obsFor("a", math.SmallestNonzeroFloat64*week.Seconds(), week, 50, 3*time.Hour, now)
-	if r, err := Compute(tiny.Snapshot, now, p.Params); err != nil || r.Score != math.SmallestNonzeroFloat64 {
-		t.Fatalf("setup: want a positive raw score that underflows under discount, got %+v, %v", r, err)
-	}
-	for range p.Warmup {
-		r := e.Cycle([]Observation{tiny}, now)
-		if d := find(t, r, "a"); d.State != StatePending || d.Write || r.Changed != 0 {
-			t.Fatalf("got %+v changed=%d, want no price after discount underflow", d, r.Changed)
+func TestDiscountNeverUnderflowsAScoreToNothing(t *testing.T) {
+	// The smallest score the scorer accepts, discounted, underflows to zero. The
+	// quantizer ignores zero, and a bucket never committed then reads as the
+	// anchor weight instead of the floor — whatever unit the anchor is in.
+	tinyAnchor := penalized()
+	tinyAnchor.Quantizer.R0 = math.SmallestNonzeroFloat64
+	for name, p := range map[string]Policy{"default anchor": penalized(), "tiny anchor": tinyAnchor} {
+		e := NewEngine(p)
+		week := 7 * 24 * time.Hour
+		tiny := obsFor("a", math.SmallestNonzeroFloat64*week.Seconds(), week, 50, 3*time.Hour, now)
+		for range 2 {
+			e.Fold(map[string]Outcomes{"a": {Requests: 10, Failures: 10}}, now)
+			cycle(e, []Observation{tiny}, now)
+		}
+		if got := e.Accounts()["a"]; got.Weight != p.Quantizer.MinWeight {
+			t.Errorf("%s: got %+v, want the minimum weight", name, got)
 		}
 	}
 }

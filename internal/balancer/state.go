@@ -154,11 +154,17 @@ func (p Policy) evaluate(prev Account, obs Observation, now time.Time) (Account,
 	if p.ErrorPenalty {
 		score *= 1 - next.ErrorRate
 	}
-	if !(score > 0) || math.IsInf(score, 0) {
+	if math.IsNaN(score) || math.IsInf(score, 0) {
 		next.State = StatePending
 		return next, rate, nil
 	}
-	next.Bucket, _ = p.Quantizer.Commit(prev.Bucket, score)
+	if score > 0 {
+		next.Bucket, _ = p.Quantizer.Commit(prev.Bucket, score)
+	} else {
+		// Only a non-quota error penalty can consume a valid positive price.
+		lo, _ := p.Quantizer.Bounds()
+		next.Bucket = Bucket{Index: lo, Set: true}
+	}
 	next.Weight = p.Quantizer.Weight(next.Bucket.Index)
 	next.State = StateActive
 	if next.Weight <= p.Quantizer.MinWeight {
