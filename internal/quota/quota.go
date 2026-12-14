@@ -55,8 +55,7 @@ func (s Snapshot) Scaled(capacity float64) Snapshot {
 	for _, w := range []*Window{&s.Weekly, &s.FiveHour} {
 		scaled := w.Remaining / 100 * capacity
 		// A balance the account still holds must not underflow into the value
-		// that means exhausted: that writes weight 0, which the host reads as a
-		// hard exclusion and answers by evicting the sticky sessions too.
+		// that means exhausted: it would suppress a valid pricing update.
 		if scaled == 0 && w.Remaining > 0 {
 			scaled = math.SmallestNonzeroFloat64
 		}

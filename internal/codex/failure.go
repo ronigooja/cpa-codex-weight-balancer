@@ -29,7 +29,7 @@ var (
 // AccountFault reports whether a failed request counts against the credential
 // that carried it. It mirrors the host's IsRequestFault, so the plugin blames an
 // account for exactly what the host would rotate away from, minus two cases: a
-// 429, which the recheck path answers with a probe, and a client that hung up.
+// 429, which belongs to the host, and a client that hung up.
 func AccountFault(status int, body string) bool {
 	switch status {
 	case http.StatusTooManyRequests, statusClientClosedRequest:

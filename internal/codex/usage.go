@@ -44,9 +44,7 @@ type Dormancy struct {
 	// Weekly is the budget the score is computed from: while it is dormant the
 	// account is priced forever as though it had a whole week left to spend.
 	Weekly bool
-	// Short is the availability gate only — it never moves a weight. Starting
-	// it early moves its reset earlier relative to a later burst, which shortens
-	// the exclusion when the short budget is spent.
+	// Short never contributes to the score. A spent short window skips pricing.
 	Short bool
 }
 

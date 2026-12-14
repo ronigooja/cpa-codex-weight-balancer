@@ -176,8 +176,7 @@ func Decode(raw []byte) (Resolved, error) {
 
 // finite rejects the YAML literals .nan and .inf. Every other check here is a
 // comparison, and NaN passes all of them: an infinite alpha drives every score
-// to zero, which the state machine reads as exhausted quota and answers by
-// zeroing the whole fleet's weights.
+// to zero, preventing the entire fleet from being priced.
 func finite(v float64, field string) error {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return fmt.Errorf("%s must be a finite number", field)

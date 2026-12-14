@@ -128,8 +128,7 @@ func TestDecodeIntervalFloorIsInclusive(t *testing.T) {
 func TestRejectsNonFiniteNumbers(t *testing.T) {
 	// YAML has literals for these, and every validation here is a comparison
 	// that NaN silently passes. An infinite alpha drives every score to zero,
-	// which the state machine reads as "quota exhausted" and writes 0 weight
-	// across the whole fleet.
+	// preventing valid weight calculations across the fleet.
 	for _, yaml := range []string{
 		"alpha: .nan",
 		"alpha: .inf",

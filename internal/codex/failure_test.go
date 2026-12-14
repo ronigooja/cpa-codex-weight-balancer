@@ -24,7 +24,7 @@ func TestAccountFaultFollowsTheHostRequestFaultRule(t *testing.T) {
 			`{"error":{"code":"invalid_request_error","type":"authentication_error"}}`, true},
 		"non-object error field": {http.StatusInternalServerError, `{"error":"boom"}`, true},
 
-		// 429 is the recheck path's to act on, not a reason to reprice.
+		// CPA handles rate limits; they are not a reason to reprice.
 		"rate limited":            {http.StatusTooManyRequests, "", false},
 		"client closed":           {499, "context canceled", false},
 		"bad request":             {http.StatusBadRequest, "", false},
