@@ -86,7 +86,7 @@ func TestErrorPenaltyDiscountsTheCreditsToo(t *testing.T) {
 	for range e.Policy.Warmup {
 		r = cycle(e, []Observation{withResets(healthy("broken", now), time.Hour)}, now)
 	}
-	if got := find(t, r, "broken"); got.State != StatePending || got.Write {
-		t.Fatalf("got %+v, want no pricing at a full discount, credits or not", got)
+	if got := find(t, r, "broken"); got.Weight != e.Policy.Quantizer.MinWeight || got.State != StateDraining {
+		t.Fatalf("got %+v, want minimum positive price for a healthy window at full error penalty", got)
 	}
 }

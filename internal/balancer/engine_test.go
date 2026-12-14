@@ -329,7 +329,8 @@ func TestUnpriceableObservationsDoNotRepairDiskOrRetryFailedSaves(t *testing.T) 
 		{"exhausted", func(_ *Engine, o *Observation) { o.Snapshot.Weekly.Remaining = 0 }, false},
 		{"blocked", func(_ *Engine, o *Observation) { o.Snapshot.FiveHour.Remaining = 0 }, false},
 		{"circuit broken", func(_ *Engine, o *Observation) { o.CircuitBroken = true }, false},
-		{"zero effective score", func(e *Engine, _ *Observation) {
+		{"exhausted with full error penalty", func(e *Engine, o *Observation) {
+			o.Snapshot.Weekly.Remaining = 0
 			e.Fold(map[string]Outcomes{"a": {Requests: 10, Failures: 10}}, now)
 		}, false},
 		{"expired weekly window", func(_ *Engine, o *Observation) { o.Snapshot.Weekly.ResetAt = now }, true},
