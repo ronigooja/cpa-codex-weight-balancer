@@ -20,7 +20,7 @@ import (
 
 const (
 	pluginName    = "cpa-codex-weight-balancer"
-	pluginVersion = "0.7.2"
+	pluginVersion = "0.7.3"
 	// The host rejects a registration whose Author or GitHubRepository is
 	// blank, regardless of which capabilities it declares.
 	pluginAuthor = "duanzhenyu"
@@ -36,14 +36,10 @@ var (
 
 // worker owns one configuration's ticker and controller.
 type worker struct {
-	cfg  pluginconf.Resolved
-	ctl  *controller.Controller
-	stop chan struct{}
-	done chan struct{}
-	// wake carries rejections from the host's usage queue to the loop. One
-	// signal is enough: the controller holds the rejections themselves.
-	wake chan struct{}
-
+	cfg      pluginconf.Resolved
+	ctl      *controller.Controller
+	stop     chan struct{}
+	done     chan struct{}
 	resultMu sync.Mutex
 	lastRun  time.Time
 	lastErr  string
@@ -135,12 +131,12 @@ func pluginRegistration() registration {
 				{Name: "warmup", Type: pluginapi.ConfigFieldTypeInteger, Description: "接管权重前需要连续成功探测的次数。未达标前插件不碰该凭据的 weight 字段。"},
 				{Name: "freshness", Type: pluginapi.ConfigFieldTypeString, Description: "探测开始失败后，冻结的旧权重还能继续信任多久，例如 90m。超时后在状态页标记为 stale。"},
 				{Name: "kickstart", Type: pluginapi.ConfigFieldTypeBoolean, Description: "周额度窗口从未启动过的账号，是否自动发一个最小推理请求把计时点着。这是本插件唯一会消耗额度的动作，默认关闭，dry_run 时不执行。"},
-				{Name: "kickstart_short_window", Type: pluginapi.ConfigFieldTypeBoolean, Description: "五小时窗口从未启动过时，是否同样点火。独立开关，默认关闭。注意它不改变本插件算出的任何权重——短窗口只是可用性闸门，不参与打分；它换来的是该窗口提前起算、从而在后续爆发用量打满时更早重置。窗口每几小时自己过期，所以闲置账号会反复触发，按冷却计费。"},
+				{Name: "kickstart_short_window", Type: pluginapi.ConfigFieldTypeBoolean, Description: "五小时窗口从未启动过时，是否同样点火。独立开关，默认关闭。短窗口不参与打分；点火让该窗口提前起算、从而在后续爆发用量打满时更早重置。窗口每几小时自己过期，所以闲置账号会反复触发，按冷却计费。"},
 				{Name: "kickstart_model", Type: pluginapi.ConfigFieldTypeString, Description: "点火请求使用的模型。Codex 会拒绝自家更小的模型，留空则用默认的 gpt-5.6-sol。"},
 				{Name: "kickstart_cooldown", Type: pluginapi.ConfigFieldTypeString, Description: "同一账号两次点火的最短间隔，例如 1h，最小 1m。按尝试记账而非按成功——中途失败的请求可能已在上游计费。"},
 				{Name: "error_penalty", Type: pluginapi.ConfigFieldTypeBoolean, Description: "账号自身原因的失败请求（401/403/5xx/网络错误等；不含 429、客户端断开和请求本身的错误）是否压低该账号权重。按 error_window 内的错误率等比打折，只在探测周期上生效，最低降到 1、绝不排除。默认关闭。"},
 				{Name: "error_window", Type: pluginapi.ConfigFieldTypeString, Description: "错误率回看多久，例如 12h，默认 12h，不得短于 interval。窗口外的报错不再计入；越长惩罚保留越久，降权后回升途中的跨档写入也越分散。"},
-				{Name: "reset_credits", Type: pluginapi.ConfigFieldTypeBoolean, Description: "是否把账号攒下的主动重置次数计入权重。每张未过期的重置券按「一整个周窗口、期限为其到期时间」叠加打分：券越多、越快到期，权重越高，好让该号先被用完再兑换。插件不会自动兑换。额度已耗尽的号有券也照样排除。开启后每轮每个号多一次带 token 的请求。默认关闭。"},
+				{Name: "reset_credits", Type: pluginapi.ConfigFieldTypeBoolean, Description: "是否把账号攒下的主动重置次数计入权重。每张未过期的重置券按「一整个周窗口、期限为其到期时间」叠加打分：券越多、越快到期，权重越高，好让该号先被用完再兑换。插件不会自动兑换，也不会改动额度已耗尽账号的权重。开启后每轮每个号多一次带 token 的请求。默认关闭。"},
 				{Name: "dry_run", Type: pluginapi.ConfigFieldTypeBoolean, Description: "空跑模式：照常探测并计算权重，但不写回任何凭据。首次部署建议开启。"},
 			},
 		},
@@ -195,14 +191,11 @@ func reconfigure(request []byte) error {
 		ctl:  controller.New(hostBridge{}, cfg.Options),
 		stop: make(chan struct{}),
 		done: make(chan struct{}),
-		wake: make(chan struct{}, 1),
 	}
 	if previous != nil {
 		// Both halves matter: Accounts keeps the committed buckets, Written
 		// keeps what is already on disk. Dropping either makes the first cycle
-		// after a reload rewrite every credential — and dropping Accounts also
-		// drops the deadline that re-admits an excluded credential while its
-		// probe is down, stranding it at the host's hard exclusion.
+		// after a reload rewrite every credential.
 		engine := previous.ctl.Engine()
 		accounts := engine.Accounts()
 		if !samePricing(previous.cfg, cfg) {
@@ -216,7 +209,6 @@ func reconfigure(request []byte) error {
 		// from re-billing the account every cycle, and the host reconfigures
 		// far more often than that cooldown is long.
 		next.ctl.RestoreKickstarts(previous.ctl.Kickstarts())
-		next.ctl.RestoreRechecks(previous.ctl.Rechecks())
 		next.ctl.RestoreResetCredits(previous.ctl.ResetCredits())
 	}
 	current = next
@@ -254,68 +246,20 @@ func (w *worker) loop() {
 	}
 	ticker := time.NewTicker(w.cfg.Interval)
 	defer ticker.Stop()
-	recovery := time.NewTimer(time.Hour)
-	recovery.Stop()
-	defer recovery.Stop()
-	failed := w.cycle(false) != nil
+	w.cycle(false)
 	for {
-		w.arm(recovery, failed)
 		select {
 		case <-w.stop:
 			return
 		case <-ticker.C:
-			failed = w.cycle(true) != nil
-		case <-w.wake:
-			failed = w.recheck() != nil
-		case <-recovery.C:
-			failed = w.recheck() != nil
+			w.cycle(true)
 		}
 	}
 }
 
-// arm points the timer at the controller's next recheck.
-func (w *worker) arm(timer *time.Timer, failed bool) {
-	timer.Stop()
-	now := time.Now().UTC()
-	if at, ok := w.ctl.NextRecheck(now); ok {
-		timer.Reset(recheckDelay(now, at, failed))
-	}
-}
-
-// recheckDelay is how long to wait for a recheck due at at. One that failed
-// learned nothing, and an overdue timer fired straight back at it spins on the
-// host.
-func recheckDelay(now, at time.Time, failed bool) time.Duration {
-	delay := max(at.Sub(now), 0)
-	if failed {
-		delay = max(delay, controller.RecheckGap)
-	}
-	return delay
-}
-
-// reject notes a 429 and wakes the loop without waiting for it: the caller is
-// the host's usage queue.
-func (w *worker) reject(authIndex string) {
-	if !w.ctl.NoteRejected(authIndex) {
-		return
-	}
-	select {
-	case w.wake <- struct{}{}:
-	default:
-	}
-}
-
-func (w *worker) recheck() error {
-	if _, err := w.ctl.Recheck(time.Now().UTC()); err != nil {
-		hostBridge{}.Log("warn", "recheck failed: "+err.Error())
-		return err
-	}
-	return nil
-}
-
 // cycle runs one cycle; only a tick folds the request outcomes, so a refresh or
 // a reload prices with the rate the last tick settled.
-func (w *worker) cycle(tick bool) error {
+func (w *worker) cycle(tick bool) {
 	run := w.ctl.RunCycle
 	if tick {
 		run = w.ctl.Tick
@@ -329,12 +273,11 @@ func (w *worker) cycle(tick bool) error {
 	w.resultMu.Unlock()
 	if err != nil {
 		hostBridge{}.Log("warn", "cycle failed: "+err.Error())
-		return err
+		return
 	}
 	if report.Changed > 0 {
 		hostBridge{}.Log("info", fmt.Sprintf("wrote %d of %d pending weight changes across %d credentials", report.Wrote, report.Changed, len(report.Decisions)))
 	}
-	return nil
 }
 
 func handleManagement(raw []byte) ([]byte, error) {
@@ -406,8 +349,6 @@ func (w *worker) status() map[string]any {
 			row["error"] = d.Error
 		}
 		if account, ok := accounts[d.AuthID]; ok {
-			// A recheck moves an account between cycles, and this is the only
-			// place that shows it before the next one.
 			row["state"], row["weight"] = stateName(account.State), account.Weight
 			row["stale"] = account.Stale
 			if account.Bucket.Set {
@@ -415,9 +356,6 @@ func (w *worker) status() map[string]any {
 			}
 			if w.cfg.Options.Policy.ErrorPenalty {
 				row["error_rate"] = account.ErrorRate
-			}
-			if !account.RecoverAt.IsZero() {
-				row["recover_at"] = account.RecoverAt.Format(time.RFC3339)
 			}
 		}
 		if w.cfg.Options.ResetCredits {
@@ -453,8 +391,6 @@ func (w *worker) status() map[string]any {
 		// registered but never reached is otherwise indistinguishable from a
 		// fleet that happens to be idle.
 		"observations_pending": w.ctl.Pending(),
-		// Credentials a 429 has queued for a probe off the timer.
-		"rejections_pending": w.ctl.Rejections(),
 		// Kickstart is the one thing here that spends quota, so its switches, its
 		// effective model and what it has actually done are all reportable.
 		"kickstart":              w.cfg.Options.Kickstart,
@@ -477,9 +413,6 @@ func (w *worker) status() map[string]any {
 	if !lastRun.IsZero() {
 		out["last_run"] = lastRun.Format(time.RFC3339)
 	}
-	if last := w.ctl.LastRecheck(); !last.IsZero() {
-		out["last_recheck"] = last.Format(time.RFC3339)
-	}
 	if lastErr != "" {
 		out["last_error"] = lastErr
 	}
@@ -492,8 +425,6 @@ func stateName(s balancer.State) string {
 		return "active"
 	case balancer.StateDraining:
 		return "draining"
-	case balancer.StateUnavailable:
-		return "unavailable"
 	default:
 		return "pending"
 	}

@@ -28,8 +28,8 @@ func (o *outcomes) drain() map[string]balancer.Outcomes {
 }
 
 // NoteOutcome counts one request the host served on this credential, and
-// whether it failed for a reason of the credential's own. Like NoteRejected it
-// does no I/O and moves no weight: the count waits for the ticker. It reports
+// whether it failed for a reason of the credential's own. It does no I/O and
+// moves no weight: the count waits for the ticker. It reports
 // whether the request was counted, which it never is with the switch off.
 func (c *Controller) NoteOutcome(authIndex string, failed bool, requestedAt time.Time) bool {
 	authIndex = strings.TrimSpace(authIndex)

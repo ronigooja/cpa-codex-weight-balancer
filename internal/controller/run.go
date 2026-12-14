@@ -20,14 +20,6 @@ func (c *Controller) run(now time.Time, fold bool) (balancer.Report, error) {
 	}
 
 	observed := c.observed.drain()
-	// An excluded account is priced by probe alone. A request that began before
-	// its budget ran out can finish after the exclusion, leaving a reading of
-	// quota the account no longer has.
-	for id, account := range c.engine.Accounts() {
-		if account.State == balancer.StateUnavailable {
-			delete(observed, id)
-		}
-	}
 	names := make(map[string]string, len(entries))
 	observations := make([]balancer.Observation, 0, len(entries))
 	var dormantCreds []string
@@ -65,7 +57,6 @@ func (c *Controller) run(now time.Time, fold bool) (balancer.Report, error) {
 	}
 
 	c.kicks.observe(dormancy)
-	c.rechecks.list(listed)
 	c.resets.keep(listed)
 	if fold {
 		tally := c.outcomes.drain()
@@ -234,6 +225,10 @@ func (c *Controller) observation(u codex.Usage) balancer.Observation {
 // the routing accumulator had been wiped when nothing moved. A restart hits
 // this path for every credential, having lost its record of what it wrote.
 func (c *Controller) write(name, authIndex string, weight int64) (bool, error) {
+	// Only the host manages availability; zero would hard-disable routing.
+	if weight <= 0 {
+		return false, fmt.Errorf("refusing to save non-positive weight %d", weight)
+	}
 	fresh, raw, err := c.host.AuthGet(authIndex)
 	if err != nil {
 		return false, fmt.Errorf("re-read before save: %w", err)

@@ -43,7 +43,7 @@ func mixedTraffic() []pluginapi.UsageRecord {
 		failedRecord(0, "connection reset by peer"),
 		failedRecord(499, "context canceled"),
 		failedRecord(http.StatusBadRequest, `{"error":{"code":"context_length_exceeded"}}`),
-		rateLimited(),
+		failedRecord(http.StatusTooManyRequests, `{"error":{"code":"usage_limit_reached"}}`),
 	}
 }
 
@@ -55,12 +55,9 @@ func TestHookTalliesOutcomesWhenThePenaltyIsOn(t *testing.T) {
 		}
 	}
 	// A client that hung up or sent a bad request says nothing about the
-	// account, and a 429 belongs to the recheck path.
+	// account. A 429 is ignored entirely.
 	if got := pendingOutcomes(t)["a"]; got != (balancer.Outcomes{Requests: 4, Failures: 2}) {
 		t.Fatalf("tally %+v, want 4 requests with 2 failures", got)
-	}
-	if n := pendingRejections(t); n != 1 {
-		t.Fatalf("rejections = %d: the 429 must still queue its probe", n)
 	}
 
 	// An image-generation tool call arrives as two served records of one attempt.
@@ -149,7 +146,6 @@ func faultyWorker(t *testing.T, interval time.Duration) (*worker, faultyHost) {
 		ctl:  controller.New(h, cfg.Options),
 		stop: make(chan struct{}),
 		done: make(chan struct{}),
-		wake: make(chan struct{}, 1),
 	}
 	for i := range 10 {
 		w.ctl.NoteOutcome("a", true, time.Now().Add(time.Duration(i)))

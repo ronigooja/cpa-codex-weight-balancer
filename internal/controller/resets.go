@@ -86,8 +86,7 @@ func (c *Controller) resetWindows(authIndex string) []quota.Window {
 }
 
 // ResetCreditsState is what the status route renders and what survives a
-// configuration reload: a recheck prices from it, and the first cycle after a
-// reload may fail to fetch.
+// configuration reload: the first cycle after a reload may fail to fetch.
 type ResetCreditsState struct {
 	Held   map[string][]time.Time
 	Errors map[string]string

@@ -161,33 +161,6 @@ func TestResetCreditsAreScaledWithTheSnapshot(t *testing.T) {
 	}
 }
 
-// Re-admission commits a bucket, so it must price the way the next cycle will.
-// Only the timer fetches: a recheck answers a 429 and works from the cache.
-func TestRecheckPricesWithTheCachedCredits(t *testing.T) {
-	readmit := func(on bool) (int64, *fakeHost) {
-		h := newFakeHost()
-		h.resets = map[string]string{"tok": creditsBody(now.Add(3 * 24 * time.Hour))}
-		c := New(h, Options{Policy: balancer.DefaultPolicy(), ResetCredits: on})
-		run(t, c, 2)
-		exclude(t, h, c)
-		h.requests, h.saves = nil, nil
-		h.usage = usageBody
-		recheck(t, c, rejectedAt.Add(2*time.Hour+RecoveryGrace))
-		if len(h.saves) != 1 {
-			t.Fatalf("saves %+v, want the re-admission", h.saves)
-		}
-		return savedWeight(t, h.saves[0]), h
-	}
-	plain, _ := readmit(false)
-	banked, h := readmit(true)
-	if banked <= plain {
-		t.Fatalf("re-admitted at %d, %d without credits: the recheck ignored them", banked, plain)
-	}
-	if n := len(h.byURL(ResetCreditsEndpoint)); n != 0 {
-		t.Fatalf("a recheck fetched credits %d times", n)
-	}
-}
-
 func TestResetCreditsSurviveHandOver(t *testing.T) {
 	h := pair()
 	c := New(h, resetOpts())
@@ -214,24 +187,19 @@ func TestResetCreditsOffIgnoresAHandedOverList(t *testing.T) {
 }
 
 func TestResetCreditsForgetUnlistedCredentials(t *testing.T) {
-	for name, list := range map[string]func(*Controller){
-		"cycle":   func(c *Controller) { run(t, c, 1) },
-		"recheck": func(c *Controller) { recheck(t, c, now.Add(time.Minute)) },
-	} {
-		h := pair()
-		c := New(h, resetOpts())
-		run(t, c, 1)
-		h.resetsStatus = 503
-		run(t, c, 1)
-		h.entries = h.entries[:1]
-		list(c)
-		state := c.ResetCredits()
-		if _, held := state.Held["b"]; held {
-			t.Errorf("%s kept credits for a credential the host no longer lists", name)
-		}
-		if _, failed := state.Errors["b"]; failed {
-			t.Errorf("%s kept a fetch error for a credential the host no longer lists", name)
-		}
+	h := pair()
+	c := New(h, resetOpts())
+	run(t, c, 1)
+	h.resetsStatus = 503
+	run(t, c, 1)
+	h.entries = h.entries[:1]
+	run(t, c, 1)
+	state := c.ResetCredits()
+	if _, held := state.Held["b"]; held {
+		t.Error("kept credits for a credential the host no longer lists")
+	}
+	if _, failed := state.Errors["b"]; failed {
+		t.Error("kept a fetch error for a credential the host no longer lists")
 	}
 }
 
@@ -258,17 +226,15 @@ func TestRestoredResetCreditsAreCopied(t *testing.T) {
 }
 
 func TestResetCreditsAreSafeAlongsideCycles(t *testing.T) {
-	// The status route reads the credits while the worker cycles and rechecks.
+	// The status route reads the credits while the worker cycles.
 	// Run with -race; the barrier makes them overlap.
 	h := pair()
 	c := New(h, resetOpts())
-	c.NoteRejected("b")
 
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	for _, work := range []func(int){
 		func(i int) { c.RunCycle(now.Add(time.Duration(i) * time.Second)) },
-		func(i int) { c.NoteRejected("b"); c.Recheck(now.Add(time.Duration(i) * time.Minute)) },
 		func(int) { c.ResetCredits() },
 	} {
 		wg.Add(1)

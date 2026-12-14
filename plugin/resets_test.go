@@ -53,8 +53,7 @@ func TestResetCreditsAreAdvertisedAndReported(t *testing.T) {
 }
 
 // The host reconfigures on every auth-file change, its own write-back included.
-// A rebuild that drops the credits leaves rechecks pricing without them until
-// the next tick.
+// A rebuild keeps the last list in case the first fetch after reload fails.
 func TestReconfigureCarriesResetCreditsAcross(t *testing.T) {
 	configure(t, "interval: 15m\nreset_credits: true\ndry_run: true")
 	mu.Lock()

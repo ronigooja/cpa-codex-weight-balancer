@@ -77,9 +77,9 @@ type Options struct {
 	// KickstartShortWindow does the same for the five-hour budget. It is a
 	// separate switch because it buys something else and costs more often: the
 	// short window never enters the score, so starting it moves no weight —
-	// it only brings the window's reset forward, shortening the exclusion when
-	// a later burst spends that budget. And unlike the week, it expires on its
-	// own, so an idle account reads dormant again every few hours.
+	// it only brings the window's reset forward when a later burst spends that
+	// budget. Unlike the week, it expires on its own, so an idle account reads
+	// dormant again every few hours.
 	KickstartShortWindow bool
 	KickstartModel       string
 	KickstartCooldown    time.Duration
@@ -107,9 +107,6 @@ type Controller struct {
 	observed observations
 	// kicks remembers which dormant credentials have already been nudged.
 	kicks kickstarts
-	// rechecks queues the credentials the host saw rejected, for a probe off the
-	// timer.
-	rechecks rechecks
 	// outcomes counts each credential's requests since the last tick.
 	outcomes outcomes
 	// resets holds each credential's banked reset credits.

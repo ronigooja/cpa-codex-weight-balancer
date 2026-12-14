@@ -8,10 +8,12 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+
+	"github.com/duanzhenyu/cpa-codex-weight-balancer/internal/controller"
 )
 
 // pendingObservations reads what the live worker has collected but not yet
-// priced. It is the only externally visible effect the hook is allowed to have.
+// priced.
 func pendingObservations(t *testing.T) int {
 	t.Helper()
 	mu.Lock()
@@ -112,10 +114,7 @@ func TestUsageRecordBeforeConfigureIsNotAnError(t *testing.T) {
 }
 
 func TestUsageHookNeverWritesAWeight(t *testing.T) {
-	// No host API is installed in tests, so any host call fails closed and a
-	// write attempt would surface as an error envelope. The stronger guarantee
-	// is structural: the hook only ever reaches Controller.Observe and
-	// NoteRejected, neither of which calls the host.
+	// The hook only buffers observations and request outcomes.
 	configure(t, "interval: 15m")
 	for range 100 {
 		if env := call(t, pluginabi.MethodUsageHandle, codexRecord()); !env.OK {
@@ -152,11 +151,8 @@ func TestStatusReportsWhetherUsageRecordsAreArriving(t *testing.T) {
 }
 
 func TestFailedRequestsAreNotUsedAsQuotaReadings(t *testing.T) {
-	// A 429 answers with perfectly well-formed headers saying the account is
-	// spent. Ingesting them would run the credential through rate.Blocked to
-	// weight 0 — a hard exclusion that also evicts its bound sticky sessions —
-	// at request rate rather than on the timer. A 429 only queues a probe; this
-	// plugin prices from responses the host actually served.
+	// Even if a failed response carries well-formed headers, it must not
+	// replace quota from a served request or suppress the next normal probe.
 	configure(t, "interval: 15m")
 	for name, mark := range map[string]func(*pluginapi.UsageRecord){
 		"failed flag": func(r *pluginapi.UsageRecord) { r.Failed = true },
@@ -176,6 +172,39 @@ func TestFailedRequestsAreNotUsedAsQuotaReadings(t *testing.T) {
 			t.Fatalf("%s: pending = %d, want the credential left to its probe", name, n)
 		}
 	}
+}
+
+func TestRateLimitedUsageDoesNotTriggerACycle(t *testing.T) {
+	cfg := decode(t, "interval: 15m\nerror_penalty: true")
+	h := faultyHost{lists: make(chan struct{}, 1)}
+	w := &worker{
+		cfg:  cfg,
+		ctl:  controller.New(h, cfg.Options),
+		stop: make(chan struct{}),
+		done: make(chan struct{}),
+	}
+	mu.Lock()
+	current = w
+	mu.Unlock()
+	go w.loop()
+	t.Cleanup(stopRuntime)
+	listed(t, h) // startup cycle
+
+	record := failedRecord(http.StatusTooManyRequests, `{"error":{"code":"usage_limit_reached"}}`)
+	record.ResponseHeaders.Set("X-Codex-Primary-Used-Percent", "100")
+	if env := call(t, pluginabi.MethodUsageHandle, record); !env.OK {
+		t.Fatalf("usage.handle rejected: %+v", env.Error)
+	}
+	if w.ctl.Pending() != 0 || len(w.ctl.Outcomes()) != 0 {
+		t.Fatal("429 was recorded as quota or a request outcome")
+	}
+	select {
+	case <-h.lists:
+		t.Fatal("429 triggered an unscheduled cycle")
+	case <-time.After(100 * time.Millisecond):
+	}
+	managementCall(t, http.MethodPost, pluginName+refreshPath)
+	listed(t, h) // manual refresh still runs a cycle
 }
 
 func TestObservedAtIsWhenTheRequestCompleted(t *testing.T) {

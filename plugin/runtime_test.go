@@ -206,40 +206,35 @@ func TestReconfigureCarriesTheCommittedWeightsAcross(t *testing.T) {
 }
 
 // Changing a pricing input invalidates the committed bucket — it is a
-// coordinate in the old scoring function — but nothing else. Dropping the whole
-// account drops the exclusion's recovery deadline with it, and freeze() needs
-// that deadline to re-admit an excluded credential while the probe is down.
-// Without it a config edit during an outage strands the account at weight 0,
-// which the host reads as a hard exclusion.
-func TestReconfigureInvalidatesBucketButKeepsRecoveryState(t *testing.T) {
-	recoverAt := time.Date(2026, 9, 12, 4, 0, 0, 0, time.UTC)
+// coordinate in the old scoring function — but not the last healthy weight.
+func TestReconfigureInvalidatesBucketButKeepsLastGoodWeight(t *testing.T) {
+	lastGood := time.Date(2026, 9, 12, 4, 0, 0, 0, time.UTC)
 	for _, reload := range []string{"interval: 15m\nalpha: 2", "interval: 15m\nbucket_q: 0.2", "interval: 15m\nt_floor: 45m"} {
 		func() {
 			configure(t, "interval: 15m\nalpha: 1")
 			current.ctl.Engine().Restore(
 				map[string]balancer.Account{"a": {
-					State:     balancer.StateUnavailable,
-					Weight:    0,
-					Bucket:    balancer.Bucket{Index: 3, Set: true},
-					LastGood:  recoverAt.Add(-40 * time.Hour),
-					RecoverAt: recoverAt,
+					State:    balancer.StateActive,
+					Weight:   1200,
+					Bucket:   balancer.Bucket{Index: 3, Set: true},
+					LastGood: lastGood,
 				}},
-				map[string]int64{"a": 0},
+				map[string]int64{"a": 1200},
 			)
 			if env := call(t, pluginabi.MethodPluginReconfigure, lifecycleRequest{ConfigYAML: []byte(reload)}); !env.OK {
 				t.Fatalf("reconfigure rejected: %+v", env.Error)
 			}
 			got, ok := current.ctl.Engine().Accounts()["a"]
 			if !ok {
-				t.Fatalf("%q discarded the account's recovery state", reload)
+				t.Fatalf("%q discarded the account's state", reload)
 			}
 			if got.Bucket.Set {
 				t.Fatalf("%q reused a bucket from the old pricing: %+v", reload, got)
 			}
-			if got.State != balancer.StateUnavailable || got.Weight != 0 || !got.RecoverAt.Equal(recoverAt) {
-				t.Fatalf("%q lost the exclusion's recovery deadline: %+v", reload, got)
+			if got.State != balancer.StateActive || got.Weight != 1200 || !got.LastGood.Equal(lastGood) {
+				t.Fatalf("%q lost the last healthy weight: %+v", reload, got)
 			}
-			if written, okWritten := current.ctl.Engine().Written()["a"]; !okWritten || written != 0 {
+			if written, okWritten := current.ctl.Engine().Written()["a"]; !okWritten || written != 1200 {
 				t.Fatalf("%q lost the confirmed disk weight: %d present=%v", reload, written, okWritten)
 			}
 			stopRuntime()

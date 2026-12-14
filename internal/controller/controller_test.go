@@ -257,19 +257,55 @@ func TestNonOKProbeIsTreatedAsFailure(t *testing.T) {
 	}
 }
 
-func TestLimitReachedExcludesAccount(t *testing.T) {
-	h := newFakeHost()
-	h.usage = `{"rate_limit":{"limit_reached":true,
-	  "primary_window":{"used_percent":100,"limit_window_seconds":18000,"reset_after_seconds":600},
-	  "secondary_window":{"used_percent":10,"limit_window_seconds":604800,"reset_after_seconds":400000}}}`
-	r := run(t, ctl(h), 2)
-	if r.Decisions[0].State != balancer.StateUnavailable || r.Decisions[0].Weight != 0 {
-		t.Fatalf("got %+v, want unavailable at weight 0", r.Decisions[0])
+func TestNonActionableCycleLeavesDiskWeightAlone(t *testing.T) {
+	for name, setup := range map[string]func(*fakeHost){
+		"limit reached": func(h *fakeHost) {
+			h.usage = strings.Replace(usageBody, `"rate_limit":{`, `"rate_limit":{"limit_reached":true,`, 1)
+		},
+		"short window spent": func(h *fakeHost) {
+			h.usage = strings.Replace(usageBody, `"used_percent":20`, `"used_percent":100`, 1)
+		},
+		"weekly window spent": func(h *fakeHost) {
+			h.usage = strings.Replace(usageBody, `"used_percent":45`, `"used_percent":100`, 1)
+		},
+		"probe returned 429": func(h *fakeHost) { h.status = 429 },
+		"probe failed":       func(h *fakeHost) { h.httpErr = errors.New("network down") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newFakeHost()
+			c := ctl(h)
+			run(t, c, 2)
+			// An operator changed the weight after the last healthy cycle. Neither
+			// a failed nor an exhausted observation should overwrite it.
+			raw := []byte(`{"type":"codex","access_token":"tok","weight":17}`)
+			h.files["a"] = raw
+			saves := len(h.saves)
+			setup(h)
+			r, err := c.Tick(now.Add(2 * time.Minute))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(r.Decisions) != 1 || r.Decisions[0].Write || r.Changed != 0 || r.Wrote != 0 {
+				t.Fatalf("non-actionable quota produced a write: %+v", r)
+			}
+			if len(h.saves) != saves || string(h.files["a"]) != string(raw) {
+				t.Fatal("non-actionable quota overwrote the on-disk weight")
+			}
+		})
 	}
-	// The key must be present: weight 0 is the host's hard exclusion, while an
-	// absent weight is its default of 1 — the opposite of an exclusion.
-	if w, ok := authfile.Weight(h.files["a"]); !ok || w != 0 {
-		t.Fatalf("on-disk weight %d present=%v, want an explicit 0", w, ok)
+}
+
+func TestWriteRejectsNonPositiveWeightsBeforeCallingAuthSave(t *testing.T) {
+	for _, weight := range []int64{0, -1} {
+		h := newFakeHost()
+		c := ctl(h)
+		saved, err := c.write("a.json", "a", weight)
+		if saved || err == nil {
+			t.Fatalf("write(%d) = %t, %v; want a rejected write", weight, saved, err)
+		}
+		if len(h.gets) != 0 || len(h.saves) != 0 {
+			t.Fatalf("write(%d) called the host: gets=%v, saves=%v", weight, h.gets, h.saves)
+		}
 	}
 }
 
