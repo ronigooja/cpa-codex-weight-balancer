@@ -1,6 +1,7 @@
 package balancer
 
 import (
+	"math"
 	"time"
 
 	"github.com/duanzhenyu/cpa-codex-weight-balancer/internal/quota"
@@ -10,29 +11,24 @@ import (
 type State uint8
 
 const (
-	// StatePending means the plugin has not seen enough consistent probes to
-	// take over the credential's weight; it must leave the field alone.
+	// StatePending means the observation is not ready for positive pricing;
+	// the plugin leaves the credential's weight alone.
 	StatePending State = iota
 	// StateActive means the weight tracks the quantized quota rate.
 	StateActive
 	// StateDraining means the rate saturated at the minimum positive weight:
 	// the account still serves, but takes the smallest cold-binding share.
 	StateDraining
-	// StateUnavailable means a window is exhausted or the account tripped an
-	// account-level 429. Weight 0 evicts sticky bindings on purpose — the
-	// account cannot serve them — and lifts automatically at RecoverAt.
-	StateUnavailable
 )
 
 // Account is the per-credential state the plugin persists across restarts.
 type Account struct {
-	State     State
-	Bucket    Bucket
-	Weight    int64
-	OKStreak  int
-	LastGood  time.Time
-	RecoverAt time.Time
-	Stale     bool
+	State    State
+	Bucket   Bucket
+	Weight   int64
+	OKStreak int
+	LastGood time.Time
+	Stale    bool
 	// ErrorRate is the share of the account's requests within the error window
 	// that failed for reasons of its own. Only Engine.Fold moves it.
 	ErrorRate float64
@@ -84,7 +80,7 @@ type DiskWeight struct {
 type Policy struct {
 	Quantizer Quantizer
 	Params    Params
-	// Warmup is the number of consecutive usable probes required before the
+	// Warmup is the number of consecutive valid probes required before the
 	// plugin starts writing weights.
 	Warmup int
 	// Freshness bounds how long a frozen weight is trusted after probes fail.
@@ -143,21 +139,13 @@ func (p Policy) evaluate(prev Account, obs Observation, now time.Time) (Account,
 	next.LastGood = now
 	next.Stale = false
 
-	if next.OKStreak < p.Warmup {
+	if next.OKStreak < p.Warmup || obs.CircuitBroken || rate.Blocked || rate.Score <= 0 {
 		next.State = StatePending
 		return next, rate, nil
 	}
-	if obs.CircuitBroken || rate.Blocked || rate.Score <= 0 {
-		next.State = StateUnavailable
-		next.Weight = 0
-		next.RecoverAt = recoverAt(obs.Snapshot, now)
-		return next, rate, nil
-	}
 
-	next.RecoverAt = time.Time{}
 	score := rate.Score
-	// Added only past the exclusion: a credit is quota the account holds once
-	// someone redeems it, and until then a spent window still answers 429.
+	// Credits cannot make an exhausted account priceable before redemption.
 	for _, credit := range obs.Resets {
 		if s, ok := WindowScore(credit, now, p.Params); ok {
 			score += s
@@ -166,16 +154,11 @@ func (p Policy) evaluate(prev Account, obs Observation, now time.Time) (Account,
 	if p.ErrorPenalty {
 		score *= 1 - next.ErrorRate
 	}
-	if score > 0 {
-		next.Bucket, _ = p.Quantizer.Commit(prev.Bucket, score)
-	} else {
-		// The discount took the whole score, or underflowed it. The quantizer
-		// ignores a zero score, which would leave an account that fails every
-		// request at the weight it held — or at the anchor, if a reload has just
-		// cleared its bucket.
-		lo, _ := p.Quantizer.Bounds()
-		next.Bucket = Bucket{Index: lo, Set: true}
+	if !(score > 0) || math.IsInf(score, 0) {
+		next.State = StatePending
+		return next, rate, nil
 	}
+	next.Bucket, _ = p.Quantizer.Commit(prev.Bucket, score)
 	next.Weight = p.Quantizer.Weight(next.Bucket.Index)
 	next.State = StateActive
 	if next.Weight <= p.Quantizer.MinWeight {
@@ -193,52 +176,12 @@ func errorRate(window []Sample) float64 {
 	return float64(sum.Failures) / float64(max(sum.Requests, errorPrior))
 }
 
-// freeze holds the last committed weight. A transient probe failure must never
-// zero a credential: that would evict its sticky sessions fleet-wide.
-//
-// An exclusion is the exception. It was granted against a reset that has now
-// passed, so holding it would strand the account at weight 0 for as long as the
-// probe stays down. Re-admission is at the minimum weight: without a fresh
-// snapshot there is nothing to price, and the next good probe corrects it.
+// freeze keeps the last price for reporting without authorizing a write.
 func (p Policy) freeze(a Account, now time.Time) Account {
+	a.State = StatePending
 	a.OKStreak = 0
 	if !a.LastGood.IsZero() && now.Sub(a.LastGood) > p.Freshness {
 		a.Stale = true
 	}
-	if a.State == StateUnavailable && !a.RecoverAt.IsZero() && !now.Before(a.RecoverAt) {
-		a.State = StateDraining
-		a.Weight = p.Quantizer.MinWeight
-		a.RecoverAt = time.Time{}
-	}
 	return a
-}
-
-// recoverAt is the reset that could lift the exclusion: the latest reset among
-// the windows actually drained, since every drained window must roll over
-// before the account can serve again. When no window is drained the account was
-// excluded by the circuit breaker, and the next boundary of any kind will do.
-func recoverAt(s quota.Snapshot, now time.Time) time.Time {
-	var at time.Time
-	for _, w := range [...]quota.Window{s.Weekly, s.FiveHour} {
-		if w.Remaining > 0 || w.Expired(now) {
-			continue
-		}
-		if at.IsZero() || w.ResetAt.After(at) {
-			at = w.ResetAt
-		}
-	}
-	if at.IsZero() {
-		// Neither window is drained, so fall back to the soonest boundary that
-		// exists at all. A missing window is the zero time, which would
-		// otherwise win this comparison and never arrive.
-		for _, w := range [...]quota.Window{s.Weekly, s.FiveHour} {
-			if w.ResetAt.IsZero() {
-				continue
-			}
-			if at.IsZero() || w.ResetAt.Before(at) {
-				at = w.ResetAt
-			}
-		}
-	}
-	return at
 }

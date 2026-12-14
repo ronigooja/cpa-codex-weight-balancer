@@ -67,17 +67,14 @@ func TestExpiredCreditAddsNothing(t *testing.T) {
 	}
 }
 
-// A credit is quota the account does not have until someone redeems it. A spent
-// window answers every request with 429 however many credits are banked, and
-// weight 0 is the only weight that stops the host routing to it.
-func TestCreditsNeverKeepASpentAccountServing(t *testing.T) {
+func TestCreditsNeverPriceASpentAccount(t *testing.T) {
 	d := weights(t, DefaultPolicy(),
 		withResets(obsFor("weekly spent", 0, 3*24*time.Hour, 50, 3*time.Hour, now), time.Hour),
 		withResets(obsFor("short spent", 500, 3*24*time.Hour, 0, 3*time.Hour, now), time.Hour),
 	)
 	for id, got := range d {
-		if got.State != StateUnavailable || got.Weight != 0 {
-			t.Errorf("%s: got %+v, want excluded at weight 0", id, got)
+		if got.State != StatePending || got.Write {
+			t.Errorf("%s: got %+v, want pending without a write", id, got)
 		}
 	}
 }
@@ -89,7 +86,7 @@ func TestErrorPenaltyDiscountsTheCreditsToo(t *testing.T) {
 	for range e.Policy.Warmup {
 		r = cycle(e, []Observation{withResets(healthy("broken", now), time.Hour)}, now)
 	}
-	if got := find(t, r, "broken"); got.Weight != e.Policy.Quantizer.MinWeight {
-		t.Fatalf("got %+v: an account failing every request sinks to the floor, credits or not", got)
+	if got := find(t, r, "broken"); got.State != StatePending || got.Write {
+		t.Fatalf("got %+v, want no pricing at a full discount, credits or not", got)
 	}
 }

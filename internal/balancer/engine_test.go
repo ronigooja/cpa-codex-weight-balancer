@@ -2,6 +2,7 @@ package balancer
 
 import (
 	"errors"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -224,9 +225,6 @@ func TestCycleAndAccountsAreSafeInParallel(t *testing.T) {
 		func(int) { e.Written() },
 		func(i int) { e.Commit("a", int64(i)) },
 		func(i int) {
-			e.Recheck(obsFor("b", 500, 7*24*time.Hour, 0, time.Hour, now), now.Add(time.Duration(i)*time.Second))
-		},
-		func(i int) {
 			e.Fold(map[string]Outcomes{"a": {Requests: 2, Failures: i % 2}}, now.Add(time.Duration(i)*time.Hour))
 		},
 		func(int) {
@@ -319,5 +317,67 @@ func TestCycleKeepsMemoryWhenTheFileWasNotRead(t *testing.T) {
 
 	if d := find(t, r, "a"); d.Write || r.Changed != 0 {
 		t.Fatalf("got %+v changed=%d, want no write", d, r.Changed)
+	}
+}
+
+func TestUnpriceableObservationsDoNotRepairDiskOrRetryFailedSaves(t *testing.T) {
+	for _, probe := range []struct {
+		name    string
+		change  func(*Engine, *Observation)
+		wantErr bool
+	}{
+		{"exhausted", func(_ *Engine, o *Observation) { o.Snapshot.Weekly.Remaining = 0 }, false},
+		{"blocked", func(_ *Engine, o *Observation) { o.Snapshot.FiveHour.Remaining = 0 }, false},
+		{"circuit broken", func(_ *Engine, o *Observation) { o.CircuitBroken = true }, false},
+		{"zero effective score", func(e *Engine, _ *Observation) {
+			e.Fold(map[string]Outcomes{"a": {Requests: 10, Failures: 10}}, now)
+		}, false},
+		{"expired weekly window", func(_ *Engine, o *Observation) { o.Snapshot.Weekly.ResetAt = now }, true},
+		{"invalid live short window", func(_ *Engine, o *Observation) { o.Snapshot.FiveHour.Remaining = math.NaN() }, true},
+		{"failed", func(_ *Engine, o *Observation) { o.Err = errors.New("probe failed") }, true},
+	} {
+		t.Run(probe.name, func(t *testing.T) {
+			for name, disk := range map[string]DiskWeight{
+				"failed save":   {},
+				"missing key":   {Read: true},
+				"changed value": {Read: true, Present: true, Weight: 1},
+			} {
+				t.Run(name, func(t *testing.T) {
+					e := NewEngine(penalized())
+					if disk.Read {
+						warmed(t, e)
+					} else {
+						for range e.Policy.Warmup {
+							e.Cycle([]Observation{healthy("a", now)}, now)
+						}
+						// Deliberately do not commit the healthy decision.
+					}
+					before := e.Accounts()["a"]
+					if !before.Bucket.Set || before.Weight <= 1 {
+						t.Fatalf("setup did not price a healthy account: %+v", before)
+					}
+					o := healthy("a", now)
+					o.Disk = disk
+					probe.change(e, &o)
+					r := e.Cycle([]Observation{o}, now)
+					d := find(t, r, "a")
+					if d.Write || r.Changed != 0 || d.Weight != before.Weight || e.Accounts()["a"].Bucket != before.Bucket {
+						t.Fatalf("got %+v changed=%d, want preserved price without a write", d, r.Changed)
+					}
+					if (d.Error != "") != probe.wantErr || d.State != StatePending {
+						t.Fatalf("unexpected skip report: %+v", d)
+					}
+					later := now.Add(e.Policy.ErrorWindow)
+					e.Fold(map[string]Outcomes{"a": {}}, later)
+					var resumed Report
+					for range e.Policy.Warmup {
+						resumed = e.Cycle([]Observation{healthy("a", later)}, later)
+					}
+					if d := find(t, resumed, "a"); !d.Write || d.Weight != before.Weight || resumed.Changed != 1 {
+						t.Fatalf("healthy pricing did not resume: %+v changed=%d", d, resumed.Changed)
+					}
+				})
+			}
+		})
 	}
 }

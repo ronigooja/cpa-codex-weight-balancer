@@ -99,25 +99,16 @@ func TestErrorsLowerTheWeight(t *testing.T) {
 	if faulty.Weight <= 0 || faulty.Weight >= clean.Weight {
 		t.Fatalf("faulty weight %d, clean %d: errors must lower the weight without zeroing it", faulty.Weight, clean.Weight)
 	}
-	if faulty.State == StateUnavailable {
-		t.Fatalf("errors must never exclude: %+v", faulty)
-	}
 }
 
-func TestEveryRequestFailingStillNeverExcludes(t *testing.T) {
-	// weight 0 is the host's hard exclusion and evicts sticky sessions; only a
-	// spent window or an account-level 429 may earn it.
+func TestFullErrorPenaltyLeavesThePreviousPriceUntouched(t *testing.T) {
 	f := newFleet(penalized())
-	d := f.run(t, 80, map[string]Outcomes{
-		"clean":  {Requests: 50},
-		"broken": {Requests: 50, Failures: 50},
-	})
-	broken := d["broken"]
-	if broken.State == StateUnavailable || broken.Weight < f.Policy.Quantizer.MinWeight {
-		t.Fatalf("got %+v, want a positive weight", broken)
-	}
-	if broken.Weight != f.Policy.Quantizer.MinWeight {
-		t.Fatalf("broken at %d: a credential failing everything must sink to the floor", broken.Weight)
+	before := f.run(t, 2, map[string]Outcomes{"a": {Requests: 10}})["a"]
+	bucket := f.Accounts()["a"].Bucket
+	f.at = f.at.Add(DefaultErrorWindow)
+	after := f.run(t, 2, map[string]Outcomes{"a": {Requests: 10, Failures: 10}})["a"]
+	if after.State != StatePending || after.Write || after.Weight != before.Weight || f.Accounts()["a"].Bucket != bucket {
+		t.Fatalf("full discount changed the price: %+v -> %+v", before, after)
 	}
 }
 
@@ -143,7 +134,7 @@ func TestOccasionalErrorsStayInsideHysteresis(t *testing.T) {
 
 func TestPenaltyHoldsForTheWindowThenLifts(t *testing.T) {
 	f := newFleet(penalized())
-	burst := f.run(t, 4, map[string]Outcomes{"clean": {Requests: 20}, "faulty": {Requests: 20, Failures: 20}})
+	burst := f.run(t, 4, map[string]Outcomes{"clean": {Requests: 20}, "faulty": {Requests: 20, Failures: 15}})
 	if burst["faulty"].Weight >= burst["clean"].Weight {
 		t.Fatalf("setup: faulty %d not below clean %d", burst["faulty"].Weight, burst["clean"].Weight)
 	}
@@ -163,10 +154,10 @@ func TestPenaltyHoldsForTheWindowThenLifts(t *testing.T) {
 func TestIdlePenaltyLiftsInOneWrite(t *testing.T) {
 	// Every write wipes the host's accumulator. An account that draws no traffic
 	// gathers no evidence, so its rate moves only as samples leave the window; a
-	// burst of nothing but failures holds at 1 until the last of it leaves, and
-	// comes back in one step rather than a write per bucket on the way up.
+	// constant failure share holds the same discount until the last sample
+	// leaves, and the weight comes back in one step rather than a write per bucket.
 	f := newFleet(penalized())
-	f.run(t, 4, map[string]Outcomes{"clean": {Requests: 20}, "faulty": {Requests: 20, Failures: 20}})
+	f.run(t, 4, map[string]Outcomes{"clean": {Requests: 20}, "faulty": {Requests: 20, Failures: 15}})
 	idle := map[string]Outcomes{"clean": {}, "faulty": {}}
 	writes := 0
 	var after map[string]Decision
@@ -221,63 +212,19 @@ func TestRestoredEngineKeepsTheWindow(t *testing.T) {
 	near(t, next.Accounts()["a"].ErrorRate, 0.5)
 }
 
-func TestDiscountNeverUnderflowsAScoreToNothing(t *testing.T) {
-	// The smallest score the scorer accepts, discounted, underflows to zero. The
-	// quantizer ignores zero, and a bucket never committed then reads as the
-	// anchor weight instead of the floor — whatever unit the anchor is in.
-	tinyAnchor := penalized()
-	tinyAnchor.Quantizer.R0 = math.SmallestNonzeroFloat64
-	for name, p := range map[string]Policy{"default anchor": penalized(), "tiny anchor": tinyAnchor} {
-		e := NewEngine(p)
-		week := 7 * 24 * time.Hour
-		tiny := obsFor("a", math.SmallestNonzeroFloat64*week.Seconds(), week, 50, 3*time.Hour, now)
-		for range 2 {
-			e.Fold(map[string]Outcomes{"a": {Requests: 10, Failures: 10}}, now)
-			cycle(e, []Observation{tiny}, now)
+func TestDiscountUnderflowLeavesWeightUntouched(t *testing.T) {
+	p := penalized()
+	e := NewEngine(p)
+	e.Restore(map[string]Account{"a": {ErrorRate: 0.75}}, nil)
+	week := 7 * 24 * time.Hour
+	tiny := obsFor("a", math.SmallestNonzeroFloat64*week.Seconds(), week, 50, 3*time.Hour, now)
+	if r, err := Compute(tiny.Snapshot, now, p.Params); err != nil || r.Score != math.SmallestNonzeroFloat64 {
+		t.Fatalf("setup: want a positive raw score that underflows under discount, got %+v, %v", r, err)
+	}
+	for range p.Warmup {
+		r := e.Cycle([]Observation{tiny}, now)
+		if d := find(t, r, "a"); d.State != StatePending || d.Write || r.Changed != 0 {
+			t.Fatalf("got %+v changed=%d, want no price after discount underflow", d, r.Changed)
 		}
-		if got := e.Accounts()["a"]; got.Weight != p.Quantizer.MinWeight {
-			t.Errorf("%s: got %+v, want the minimum weight", name, got)
-		}
-	}
-}
-
-func TestRecheckReadmitsWithThePenalty(t *testing.T) {
-	f, twin := newFleet(penalized()), newFleet(penalized())
-	for _, x := range []*fleet{f, twin} {
-		x.run(t, 3, map[string]Outcomes{"a": {Requests: 10}})
-	}
-	f.run(t, 3, map[string]Outcomes{"a": {Requests: 10, Failures: 10}})
-	twin.run(t, 3, map[string]Outcomes{"a": {Requests: 10}})
-	for _, x := range []*fleet{f, twin} {
-		d, ok := x.Recheck(spent("a", time.Hour, x.at), x.at)
-		if !ok {
-			t.Fatalf("setup: exclusion not applied: %+v", d)
-		}
-		x.Commit(d.AuthID, d.Weight)
-	}
-	later := f.at.Add(2 * time.Hour)
-	got, ok := f.Recheck(healthy("a", later), later)
-	want, _ := twin.Recheck(healthy("a", later), later)
-	if !ok || got.Weight <= 0 || got.Weight >= want.Weight {
-		t.Fatalf("readmitted at %d (ok=%v), error-free twin at %d: the penalty must survive an exclusion", got.Weight, ok, want.Weight)
-	}
-}
-
-func TestFailingAccountStillSinksAfterItsBucketIsCleared(t *testing.T) {
-	// A reload that changes pricing clears every bucket. A rate of exactly 1
-	// discounts the score to 0, the quantizer ignores it, and the unset bucket
-	// hands a credential failing every request the anchor weight.
-	f := newFleet(penalized())
-	outcomes := map[string]Outcomes{"clean": {Requests: 50}, "broken": {Requests: 50, Failures: 50}}
-	f.run(t, 80, outcomes)
-	accounts := f.Accounts()
-	for id, a := range accounts {
-		a.Bucket = Bucket{}
-		accounts[id] = a
-	}
-	f.Restore(accounts, f.Written())
-	d := f.run(t, 1, outcomes)
-	if d["broken"].Weight != f.Policy.Quantizer.MinWeight {
-		t.Fatalf("broken at %d after a bucket reset, want the floor", d["broken"].Weight)
 	}
 }

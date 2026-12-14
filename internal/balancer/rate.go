@@ -26,7 +26,8 @@ const (
 // window as a bare used_percent with no plan capacity, so a weekly percentage
 // and a 5h percentage are different units and cannot be combined — the
 // min(weekly, 5h) gate the design originally called for is not computable on
-// the real payload. The short window instead acts as a pure availability gate.
+// the real payload. The short window instead tells the engine to skip pricing
+// when it is spent.
 type Rate struct {
 	Score float64
 	// Blocked reports that the short window is spent, so the account cannot
@@ -58,7 +59,7 @@ func WindowScore(w quota.Window, now time.Time, p Params) (float64, bool) {
 	// Reject a score the arithmetic destroyed rather than one the account
 	// earned: a NaN alpha poisons the result, and a huge one overflows Pow so
 	// that quota still in hand underflows to zero. Both would otherwise read as
-	// "exhausted" and zero a healthy credential.
+	// "exhausted" and prevent pricing a healthy credential.
 	if math.IsNaN(score) || math.IsInf(score, 0) || (score == 0 && w.Remaining > 0) {
 		return 0, false
 	}
@@ -66,7 +67,7 @@ func WindowScore(w quota.Window, now time.Time, p Params) (float64, bool) {
 }
 
 // Compute scores a snapshot: the weekly window sets the pace, the short window
-// only says whether the account can serve at all.
+// only says whether pricing should be skipped due to exhaustion.
 func Compute(s quota.Snapshot, now time.Time, p Params) (Rate, error) {
 	if s.ObservedAt.After(now) {
 		return Rate{}, fmt.Errorf("snapshot %s gen %d observed in the future", s.AuthID, s.Generation)
@@ -75,8 +76,14 @@ func Compute(s quota.Snapshot, now time.Time, p Params) (Rate, error) {
 	if !ok {
 		return Rate{}, fmt.Errorf("snapshot %s gen %d: weekly window unusable", s.AuthID, s.Generation)
 	}
-	// A spent short window blocks the account until its own reset; an expired
-	// or missing one carries no information and must not block anything.
-	blocked := !s.FiveHour.Expired(now) && s.FiveHour.Remaining <= 0
+	// A missing or expired short window carries no information. A live short
+	// window must be valid to tell whether the account is exhausted.
+	blocked := false
+	if !s.FiveHour.Expired(now) {
+		if !s.FiveHour.Usable(now) {
+			return Rate{}, fmt.Errorf("snapshot %s gen %d: short window unusable", s.AuthID, s.Generation)
+		}
+		blocked = s.FiveHour.Remaining == 0
+	}
 	return Rate{Score: weekly, Blocked: blocked, Degraded: !s.Weekly.Absolute}, nil
 }

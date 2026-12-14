@@ -23,12 +23,10 @@ type Decision struct {
 	AuthID   string
 	State    State
 	Weight   int64
-	Write    bool // the weight differs from the last one written back
+	Write    bool // this cycle priced a positive weight not known to be on disk
 	Degraded bool // the score is a bare percentage, not an absolute quantity
 	Burn     Burn
-	// Error is why this account carried no usable snapshot this cycle. A
-	// frozen account and one still warming up both report state=pending at
-	// weight 0, so without this they cannot be told apart.
+	// Error is why this account carried no valid snapshot this cycle.
 	Error string
 }
 
@@ -37,13 +35,7 @@ type Report struct {
 	Decisions []Decision
 	// Changed counts the weights the engine wants moved.
 	Changed int
-	// Wrote counts the ones the host confirmed. A confirmed write is the only
-	// thing that can reset the host's smooth-WRR credits, but it does not
-	// always: the host compares only credentials present in both the old and
-	// the new weight vector, and that vector holds positive weights only, so a
-	// save dropping one to 0 removes it from the candidate set and resets
-	// nothing. The plugin cannot observe which happened, which is why it
-	// reports the two counts and claims nothing beyond them.
+	// Wrote counts the saves the host confirmed, not smooth-WRR resets.
 	Wrote int
 }
 
@@ -106,8 +98,8 @@ func (e *Engine) Restore(accounts map[string]Account, written map[string]int64) 
 }
 
 // Commit records a weight the host confirmed on disk. Until it is called the
-// weight stays outstanding, so a rejected save is retried on the next cycle
-// instead of being silently dropped.
+// weight stays outstanding, so a rejected save can be retried on a later
+// cycle with a valid positive price.
 func (e *Engine) Commit(authID string, weight int64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -170,23 +162,6 @@ func (e *Engine) Fold(tally map[string]Outcomes, now time.Time) {
 	}
 }
 
-// Recheck folds one probe taken off the timer — in answer to a rejected request,
-// or because an exclusion fell due. Only exclusions may move there: re-pricing a
-// serving account would commit a bucket the timer never chose, and the next
-// cycle would write it, wiping the host's accumulator once per rejection. Unless
-// the account is excluded before or after this probe, it reports false and
-// leaves the account exactly as it was.
-func (e *Engine) Recheck(o Observation, now time.Time) (Decision, bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	prev := e.accounts[o.Snapshot.AuthID]
-	next, rate, err := e.Policy.evaluate(prev, o, now)
-	if prev.State != StateUnavailable && next.State != StateUnavailable {
-		return Decision{}, false
-	}
-	return e.apply(o, next, rate, err), true
-}
-
 func (e *Engine) apply(o Observation, next Account, rate Rate, err error) Decision {
 	id := o.Snapshot.AuthID
 	e.reconcile(id, o.Disk)
@@ -202,8 +177,9 @@ func (e *Engine) apply(o Observation, next Account, rate Rate, err error) Decisi
 		}
 		e.previous[id] = o.Snapshot
 	}
-	// Pending accounts are not ours to touch yet.
-	if next.State != StatePending {
+	// A frozen or skipped price cannot authorize a write even if the disk
+	// differs or has never accepted a previous decision.
+	if err == nil && (next.State == StateActive || next.State == StateDraining) && next.Weight > 0 {
 		if last, ok := e.written[id]; !ok || last != next.Weight {
 			d.Write = true
 		}
