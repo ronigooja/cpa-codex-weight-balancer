@@ -15,9 +15,8 @@ credential. Routing stays entirely with the host, so `session-affinity` keeps wo
 headers. Codex reports the same two account-wide windows there that the probe fetches,
 so a credential that served a request since the last cycle is priced from that reading
 instead of costing a probe. The host dispatches those records from its own queue, so
-this is not on the request path, and the hook never writes a weight. Readings move weights
-only on the timer; a 429 queues a probe that can exclude the account at once (see Known
-limits).
+this is not on the request path, and the hook never writes a weight. Readings move weights only on the timer. HTTP 429 responses are ignored by the plugin;
+CPA owns availability and routing decisions.
 
 ## Why time-to-reset, not just remaining quota
 
@@ -46,8 +45,7 @@ percentage and a 5-hour percentage are different units and cannot be combined.
 Therefore:
 
 - the **weekly window drives the weight** (largest `limit_window_seconds`)
-- the **short window is an availability gate only** — spent means `weight: 0` until its
-  own reset, then automatic recovery
+- the **short window does not drive weights**; CPA manages availability for both windows
 
 Percentages are comparable *between accounts on the same window* only while every
 account is on the same plan. `quota_capacity` is a single fleet-wide number: it puts
@@ -87,13 +85,11 @@ switch and also off by default. It buys something different, and it is worth bei
 about what:
 
 **It changes no weight this plugin computes.** The score comes from the weekly window
-alone; the short one is a pure availability gate that only matters once it is *spent*
-(`remaining <= 0`), and a window that has never started is full. What it buys is upstream:
+alone. What it buys is upstream:
 a short window whose clock is already running resets earlier relative to a later burst. An
 account that starts its window at the moment it begins working is blocked from that moment
 plus five hours when it exhausts the budget; one whose clock was started four hours earlier
-recovers in one. That block is a `weight 0`, which the host reads as a hard exclusion and
-answers by evicting the credential's sticky sessions too, so shortening it is not nothing.
+may become available sooner, as determined by CPA.
 
 It also costs more often. The weekly clock is started once and then runs for a week; the
 short one expires on its own, and an idle account reads untouched again afterwards. **How
@@ -129,16 +125,14 @@ An account with no credits prices as before; each credit adds its own term, and 
 nearer expiry adds more. The aim is to spend the account down while its credits are still
 redeemable. **The plugin never redeems one** — that is the operator's call, in the CPA
 management page, once the account is spent. Until then a spent window still answers 429,
-so the credits are added only after the exclusion check: credits never keep a spent
-account serving, and never take one to `weight: 0`.
+so credits do not determine whether CPA can route to an account.
 
 `/wham/usage` carries only the count and no response header carries them at all, so the
 switch costs one more token-bearing `GET /wham/rate-limit-reset-credits` per credential per
 cycle, whether or not the account was probed. Only credits that are `available`,
 supported by the plan, and of type `codex_rate_limits` count; one of those without a
 usable `expires_at` fails the whole fetch. A failed fetch keeps the last list rather than
-reading as none, which would reprice the account. Rechecks price
-from that list without fetching, and it survives a configuration reload.
+reading as none, which would reprice the account. The list survives a configuration reload.
 
 ## Configuration
 
@@ -175,6 +169,14 @@ routing:
   session-affinity: true
 ```
 
+## Availability contract (v0.7.3)
+
+The plugin controls traffic distribution only; CPA owns credential availability. The plugin
+never writes zero weights. Exhausted quota in either window and failed probes cause no
+weight change. A 429 is ignored and does not trigger a probe or a weight change. An existing
+zero weight is not automatically migrated when a probe reports exhausted quota; an operator
+may need to change it independently.
+
 ## Status
 
 Both routes are Management-API authenticated, not public resources — per-credential
@@ -210,11 +212,6 @@ re-price an account whose score sits where the old hysteresis band was holding i
 `observations_pending` counts the credentials that reported quota on a served request
 since the last cycle and will therefore be priced without a probe. It is the one signal
 that separates a usage hook the host never reaches from a fleet that is simply idle.
-
-`rejections_pending` counts the credentials a 429 has queued for a probe, and
-`last_recheck` is when one was last probed off the timer. Rows show each account as it
-stands now, so an exclusion a recheck made appears before the next cycle;
-`weights_pending` and `weights_written` still describe the last cycle only.
 
 `error_penalty` and `error_window` echo those settings. With the switch on, each row carries
 `error_rate`: `failures / max(requests, 10)` over that credential's window, counting only
@@ -256,15 +253,8 @@ detected but every nudge is being rejected".
 - **`host.auth.save` replaces the whole document with no compare-and-swap.** Writes
   re-read immediately beforehand and preserve every other key, which narrows the race
   against a concurrent token refresh but does not close it.
-- **A spent short window recovers blind if the probe stays down.** `weight: 0` lifts at
-  the recorded reset even without a fresh snapshot, re-admitting the account at the
-  minimum weight. Leaving it excluded until a probe succeeds would strand it for the
-  whole outage; re-admitting it at full weight would be a guess. The next good probe
-  prices it properly.
-- **An HTTP error from the probe is treated as transient, never as exclusion.** A 429
-  on the usage endpoint says the probe was throttled, not that the account cannot serve
-  inference, so the last good weight is frozen rather than zeroed. There is no backoff:
-  a persistently failing endpoint is re-probed every `interval`.
+- **A failed probe leaves the existing weight unchanged.** There is no backoff; the
+  endpoint is probed again on a later cycle.
 - **The probe endpoint is Codex's to change.** The default URL and its payload shape
   were verified against live accounts on 2026-09-09, but nothing contractual keeps them
   stable, so the endpoint is configurable — and must be `https`, since every probe
@@ -273,8 +263,7 @@ detected but every nudge is being rejected".
   priced from the last response it served, not from the moment the cycle runs. The
   staleness is self-limiting rather than bounded: a credential quiet enough to have no
   recent reading is also one whose windows have barely moved. An idle credential is
-  probed as before, and so is an excluded one: a request that began before its budget
-  ran out can report quota left after the exclusion.
+  probed as before.
 - **The response headers are Codex's to change too.** `X-Codex-Primary/Secondary-*` was
   captured from live traffic on 2026-09-12 and CPA retains it verbatim, but it is not a
   documented contract. A response that carries no usable window is dropped and that
@@ -293,32 +282,15 @@ detected but every nudge is being rejected".
   time. The switch is safe either way — the cooldown bounds it — but the worst case is one
   minimal request per idle account per rollover, roughly five a day.
 - **`kickstart_short_window` moves no weight.** The score reads the weekly window alone.
-  The short one only gates availability once it is spent, and a window that never started
-  is full, so nudging it changes nothing this plugin writes. Its payoff is upstream: an
+  The short one does not drive weights, so nudging it changes nothing this plugin writes. Its payoff is upstream: an
   earlier reset relative to a later burst.
 - **The inference endpoint is not configurable.** `kickstart_model` is, because Codex
   rejects its own smaller models there (`gpt-5.3-codex-spark` answers "not supported when
   using Codex with a ChatGPT account"), but the URL is fixed to what CPA itself posts to. A
   fleet pointed at a non-default Codex base URL gets a failed kickstart, which is inert.
-- **A 429 triggers a probe, not an exclusion.** A failed request is still never read as
-  quota: a 429 answers with a spent window, and pricing off that would write
-  `weight: 0` — a hard exclusion that evicts bound sticky sessions — at request rate.
-  Instead the credential is queued and probed at once, off the timer, and only that
-  probe can exclude it. Off the timer only moves into or out of `weight: 0` are applied;
-  re-pricing a serving account still waits for the ticker. Rejections of one credential
-  are coalesced and probed at most once a minute, and a further 429 on an excluded
-  credential triggers no probe of its own; the ticker still probes it every cycle. On
-  top of that, a timer rechecks the exclusion 30 seconds after the recorded reset and
-  lifts it if the probe agrees; one that still reads spent is retried a minute later,
-  since whether Codex has actually reset at the instant it reported is not verified.
-  A 429 the probe does not confirm — budget left — changes nothing, and routing
-  to that account is left to the host, which derives its own recovery time from
-  `Retry-After` or blind exponential backoff capped at 30 minutes, never from the
-  `Reset-After-Seconds` sitting in that same response. A recheck whose probe fails is
-  retried once, a minute later; a probe endpoint that stays down is left to the ticker.
 - **`error_penalty` discounts; it never excludes.** With it on, every request the host
   reports on a Codex credential counts toward that credential's error rate, except a
-  failure that says nothing about the account: a 429 (the recheck path's), a client that
+  failure that says nothing about the account: a 429, a client that
   hung up (499), and a fault of the request itself — 400/409/413/422, or a body naming
   `context_length_exceeded`, `previous_response_not_found` and the like, following the
   host's own `IsRequestFault`. An image-generation tool call, which the host reports as
@@ -346,8 +318,7 @@ detected but every nudge is being rejected".
 - **`reset_credits` has an endgame.** At `alpha = 1` one credit alone prices at 2.3× a
   fresh week three days before expiry, 7× a day before, 168× an hour before, and 672× at
   the default `t_floor`. In that last day the account's bucket moves often, and every
-  move wipes the host's routing accumulator fleet-wide; the account may also spend its
-  five-hour window and be excluded, sticky sessions with it. The weekly window has the
+  move wipes the host's routing accumulator fleet-wide. The weekly window has the
   same shape near its reset — this adds one such endgame per credit. A redeemed credit
   lingers in the price for up to one cycle. What `applicable_available_count` in
   `/wham/usage` means is unknown, so it is not used.
